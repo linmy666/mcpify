@@ -1,0 +1,15 @@
+use_default_settings: true
+
+general:
+  instance_name: 'visitproject-searxng'
+
+search:
+  autocomplete: 'google'
+  formats:
+    - html
+    - json   # visitproject 走 /search?format=json，必须开启
+
+server:
+  secret_key: 'vp_9f2c7e1a4b8d3056c2eef04a87b91d3a6e7c8f10294b5a8d3e6f0c1b2a39d4e7'
+
+# 默认所有引擎开启（聚合 Google/Bing/DuckDuckGo 等数十个源）

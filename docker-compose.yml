@@ -1,0 +1,17 @@
+# visitproject 依赖的 SearXNG 元搜索引擎。
+# 只有 SearXNG 跑在容器里；visitproject 本身是 Node 进程，由 MCP 客户端启动。
+#
+# 启动：  docker-compose up -d
+# 验证：  curl 'http://localhost:8080/search?format=json&q=test'
+# 停止：  docker-compose down
+services:
+  searxng:
+    image: searxng/searxng:latest
+    container_name: visitproject-searxng
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    environment:
+      - SEARXNG_BASE_URL=http://localhost:8080/
+    restart: unless-stopped
