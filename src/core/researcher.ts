@@ -15,6 +15,7 @@ import BaseEmbedding from '../models/base/embedding';
 import { executeSearch } from './pipeline';
 import { ENGINE_PRESETS } from './searxng';
 import { getResearcherPrompt } from '../prompts/researcher';
+import { loadConfig } from '../config';
 import {
   ChatMessage,
   Chunk,
@@ -23,12 +24,22 @@ import {
   VisitTool,
 } from '../types';
 
+/** 单轮搜索后的进度回调，用于流式推送中间结果 */
+export type ResearchProgress = (data: {
+  iteration: number;
+  totalIterations: number;
+  resultsSoFar: number;
+  newResults: Chunk[];
+}) => void;
+
 export interface ResearcherInput {
   query: string;
   source: SearchSource;
   llm: BaseLLM<any>;
   embedding: BaseEmbedding<any>;
   maxIterations?: number;
+  /** 流式进度回调（每轮搜索后触发） */
+  onProgress?: ResearchProgress;
 }
 
 /** 一个研究动作（工具）的定义 */
@@ -104,11 +115,16 @@ function describeActions(actions: ResearchAction[]): string {
 }
 
 export async function runResearcher(input: ResearcherInput): Promise<Chunk[]> {
-  const maxIterations = input.maxIterations ?? (input.source === 'web' ? 6 : 4);
+  const cfg = loadConfig();
+  const maxIterations = input.maxIterations ?? cfg.maxIterations;
   const actions = buildActions(input.source);
   const actionMap = new Map(actions.map((a) => [a.name, a]));
   const tools = toVisitTools(actions);
   const toolsDescription = describeActions(actions);
+
+  // 成本护栏预算（researcher 自身的 streamText + picker/extractor + scrape 共享）
+  const llmBudget = { remaining: cfg.maxLLMCalls };
+  const scrapeBudget = { remaining: cfg.maxScrapeURLs };
 
   const messageHistory: ChatMessage[] = [
     {
@@ -121,6 +137,12 @@ export async function runResearcher(input: ResearcherInput): Promise<Chunk[]> {
   const scrapedURLs = new Set<string>();
 
   for (let i = 0; i < maxIterations; i++) {
+    // 预算耗尽则强制停止
+    if (llmBudget.remaining <= 0) {
+      console.warn('[researcher] LLM 预算耗尽，提前结束');
+      break;
+    }
+
     const systemPrompt = getResearcherPrompt(toolsDescription, 'deep', i, maxIterations);
 
     // 用 streamText 拿 tool_calls（兼容更多端点）
@@ -142,6 +164,9 @@ export async function runResearcher(input: ResearcherInput): Promise<Chunk[]> {
       }
     }
     toolCalls = Array.from(accum.values());
+
+    // researcher 自身的这一轮推理计 1 次 LLM 调用
+    llmBudget.remaining -= 1;
 
     // 没有 tool call 或最后一个不是 search → 结束
     if (toolCalls.length === 0) break;
@@ -172,6 +197,9 @@ export async function runResearcher(input: ResearcherInput): Promise<Chunk[]> {
           llm: input.llm,
           embedding: input.embedding,
           alreadyScrapedURLs: Array.from(scrapedURLs),
+          llmBudget,
+          scrapeBudget,
+          scrapeConcurrency: cfg.scrapeConcurrency,
         });
         // 记录本轮抓过的 URL，下轮避免重复抓
         chunks.forEach((c) => scrapedURLs.add(c.metadata.url));
@@ -179,9 +207,24 @@ export async function runResearcher(input: ResearcherInput): Promise<Chunk[]> {
       }),
     );
 
+    // 流式进度：把本轮新增结果推给调用方（MCP 可转成 progress notification）
+    const newThisRound = resultsPerCall.flatMap((r) => r.chunks);
+    allChunks.push(...newThisRound);
+    if (input.onProgress) {
+      try {
+        input.onProgress({
+          iteration: i + 1,
+          totalIterations: maxIterations,
+          resultsSoFar: allChunks.length,
+          newResults: newThisRound,
+        });
+      } catch {
+        /* 进度回调失败不影响主流程 */
+      }
+    }
+
     // 把 observation 回填进对话
     resultsPerCall.forEach(({ call, chunks }) => {
-      allChunks.push(...chunks);
       messageHistory.push({
         role: 'tool',
         id: call.id,

@@ -10,9 +10,11 @@ import z from 'zod';
 import BaseLLM from '../models/base/llm';
 import BaseEmbedding from '../models/base/embedding';
 import { searchSearxng, SearxngSearchOptions, SearxngRawResult } from './searxng';
+import { searchWithFallback } from './fallback';
 import Scraper from './scraper';
 import { computeSimilarity } from '../utils/similarity';
 import { splitText } from '../utils/chunker';
+import { dedupIndices } from '../utils/dedup';
 import { Chunk } from '../types';
 import { PICKER_PROMPT, getExtractorPrompt } from '../prompts/researcher';
 
@@ -24,6 +26,12 @@ export interface ExecuteSearchParams {
   embedding: BaseEmbedding<any>;
   /** 已经抓取过的 URL（跨调用去重，researcher 多轮时避免重复抓同一页） */
   alreadyScrapedURLs?: string[];
+  /** 成本护栏：最多还能调多少次 LLM（picker/extractor 共用计数） */
+  llmBudget?: { remaining: number };
+  /** 成本护栏：最多还能抓多少个 URL */
+  scrapeBudget?: { remaining: number };
+  /** 抓取并发上限 */
+  scrapeConcurrency?: number;
 }
 
 export async function executeSearch(
@@ -40,7 +48,11 @@ async function runQuickPipeline(input: ExecuteSearchParams): Promise<Chunk[]> {
   const allResults: Array<Chunk & { _embedding: number[] }> = [];
 
   const searchOne = async (q: string) => {
-    const res = await searchSearxng(q, input.searchConfig);
+    const res = await searchWithFallback(
+      q,
+      () => searchSearxng(q, input.searchConfig),
+      input.searchConfig,
+    );
 
     let enriched: Array<Chunk & { _embedding: number[] }> = [];
     try {
@@ -78,22 +90,16 @@ async function runQuickPipeline(input: ExecuteSearchParams): Promise<Chunk[]> {
     (a, b) => (b.metadata.similarity ?? 0) - (a.metadata.similarity ?? 0),
   );
 
-  // 两两去重：相似度 > 0.75 视为重复，保留先出现的
-  const keepIndices = new Set<number>();
-  for (let i = 0; i < allResults.length; i++) {
-    let isDup = false;
-    for (const j of keepIndices) {
-      if (allResults[i]._embedding.length === 0 || allResults[j]._embedding.length === 0)
-        continue;
-      if (computeSimilarity(allResults[i]._embedding, allResults[j]._embedding) > 0.75) {
-        isDup = true;
-        break;
-      }
-    }
-    if (!isDup) keepIndices.add(i);
-  }
+  // 统一去重：embedding 可用时走相似度，不可用时自动降级到 URL+标题规则
+  const keepIdx = dedupIndices(
+    allResults.map((r) => ({
+      url: r.metadata.url,
+      title: r.metadata.title,
+      embedding: r._embedding.length > 0 ? r._embedding : undefined,
+    })),
+  );
 
-  return Array.from(keepIndices)
+  return keepIdx
     .map((i) => {
       const { _embedding, ...chunk } = allResults[i];
       return chunk;
@@ -106,7 +112,11 @@ async function runDeepPipeline(input: ExecuteSearchParams): Promise<Chunk[]> {
   // 1. 召回所有查询的原始结果
   const rawResults: Chunk[] = [];
   const searchOne = async (q: string) => {
-    const res = await searchSearxng(q, input.searchConfig);
+    const res = await searchWithFallback(
+      q,
+      () => searchSearxng(q, input.searchConfig),
+      input.searchConfig,
+    );
     for (const r of res.results) {
       rawResults.push({
         content: r.content || r.title,
@@ -118,11 +128,22 @@ async function runDeepPipeline(input: ExecuteSearchParams): Promise<Chunk[]> {
 
   if (rawResults.length === 0) return [];
 
-  // 2. LLM picker 选 2-3 个最值得抓取的
+  // 2. LLM picker 选 2-3 个最值得抓取的，并给每个打分
+  if (input.llmBudget && input.llmBudget.remaining <= 0) {
+    // 预算耗尽，跳过 LLM 抓取环节，直接返回已召回的 snippet
+    return rawResults.slice(0, 5);
+  }
+  if (input.llmBudget) input.llmBudget.remaining -= 1;
+
   const pickerSchema = z.object({
-    picked_indices: z
-      .array(z.number())
-      .describe('被选中要抓取的结果索引数组'),
+    picks: z
+      .array(
+        z.object({
+          indice: z.number().describe('选中结果的 0-based 索引'),
+          score: z.number().min(0).max(1).describe('相关性分数 0-1'),
+        }),
+      )
+      .describe('被选中要抓取的结果及其相关性分数'),
   });
   type PickerOutput = z.infer<typeof pickerSchema>;
 
@@ -139,14 +160,23 @@ async function runDeepPipeline(input: ExecuteSearchParams): Promise<Chunk[]> {
     ],
   });
 
-  const picked = (pickerResponse.picked_indices || [])
+  // 把 picker 分数注入 rawResults 的 similarity 字段；保留前 3 个
+  const picked = (pickerResponse.picks || [])
     .slice(0, 3)
-    .map((i: number) => rawResults[i])
+    .map((p: { indice: number; score: number }) => {
+      const r = rawResults[p.indice];
+      if (!r) return undefined;
+      r.metadata.similarity = p.score;
+      return r;
+    })
     .filter((r: Chunk | undefined): r is Chunk => r !== undefined);
 
-  // 3. 过滤掉已经抓过的 URL
+  // 3. 过滤掉已经抓过的 URL，并受 scrape 预算限制
   const already = input.alreadyScrapedURLs ?? [];
-  const toScrape = picked.filter((r) => !already.includes(r.metadata.url));
+  let toScrape = picked.filter((r) => !already.includes(r.metadata.url));
+  if (input.scrapeBudget) {
+    toScrape = toScrape.slice(0, Math.max(0, input.scrapeBudget.remaining));
+  }
 
   // 4. 抓正文 + 分块 + LLM 抽取事实
   const extractorSchema = z.object({
@@ -157,46 +187,75 @@ async function runDeepPipeline(input: ExecuteSearchParams): Promise<Chunk[]> {
 
   const extracted: Chunk[] = [];
 
-  await Promise.all(
-    toScrape.map(async (result: Chunk) => {
-      try {
-        const scraped = await Scraper.scrape(result.metadata.url);
-        const chunks = splitText(scraped.content, 4000, 500);
-        if (chunks.length === 0) return;
+  // 简单并发限制器：同一时刻最多 concurrency 个抓取在跑
+  const concurrency = Math.max(1, input.scrapeConcurrency ?? 3);
+  await runWithConcurrency(toScrape, concurrency, async (result: Chunk) => {
+    // scrape 预算扣减
+    if (input.scrapeBudget) input.scrapeBudget.remaining -= 1;
+    try {
+      const scraped = await Scraper.scrape(result.metadata.url);
+      const chunks = splitText(scraped.content, 4000, 500);
+      if (chunks.length === 0) return;
 
-        const facts = await Promise.all(
-          chunks.map(async (chunk: string) => {
-            try {
-              const out = await input.llm.generateObject<ExtractorOutput>({
-                schema: extractorSchema,
-                messages: [
-                  { role: 'system', content: extractorPrompt },
-                  {
-                    role: 'user',
-                    content: `<queries>${input.queries.join(', ')}</queries>\n<scraped_data>${chunk}</scraped_data>`,
-                  },
-                ],
-              });
-              return out.extracted_facts;
-            } catch (err) {
-              console.warn(`[pipeline] 抽取失败 ${result.metadata.url}:`, err);
-              return '';
-            }
-          }),
-        );
+      const facts = await Promise.all(
+        chunks.map(async (chunk: string) => {
+          // extractor 预算耗尽则不再抽取（保留已抓正文片段）
+          if (input.llmBudget && input.llmBudget.remaining <= 0) return chunk;
+          if (input.llmBudget) input.llmBudget.remaining -= 1;
+          try {
+            const out = await input.llm.generateObject<ExtractorOutput>({
+              schema: extractorSchema,
+              messages: [
+                { role: 'system', content: extractorPrompt },
+                {
+                  role: 'user',
+                  content: `<queries>${input.queries.join(', ')}</queries>\n<scraped_data>${chunk}</scraped_data>`,
+                },
+              ],
+            });
+            return out.extracted_facts;
+          } catch (err) {
+            console.warn(`[pipeline] 抽取失败 ${result.metadata.url}:`, err);
+            return '';
+          }
+        }),
+      );
 
-        const merged = facts.filter(Boolean).join('\n');
-        if (merged.trim()) {
-          extracted.push({
-            content: merged,
-            metadata: { title: result.metadata.title, url: result.metadata.url },
-          });
-        }
-      } catch (err) {
-        console.warn(`[pipeline] 抓取/抽取失败 ${result.metadata.url}:`, err);
+      const merged = facts.filter(Boolean).join('\n');
+      if (merged.trim()) {
+        extracted.push({
+          content: merged,
+          metadata: { title: result.metadata.title, url: result.metadata.url },
+        });
       }
-    }),
-  );
+    } catch (err) {
+      console.warn(`[pipeline] 抓取/抽取失败 ${result.metadata.url}:`, err);
+    }
+  });
 
   return extracted;
+}
+
+/**
+ 简单并发限制器：把 items 分批，同一时刻最多 limit 个 fn 在执行。
+ fn 抛错不影响其他项（runWithConcurrency 内部 try/catch 由调用方负责，
+ 这里只负责并发控制）。
+ */
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  let cursor = 0;
+  const workers: Promise<void>[] = [];
+  const worker = async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      await fn(items[idx]);
+    }
+  };
+  for (let i = 0; i < Math.min(limit, items.length); i++) {
+    workers.push(worker());
+  }
+  await Promise.all(workers);
 }

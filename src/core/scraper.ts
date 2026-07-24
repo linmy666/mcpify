@@ -16,11 +16,24 @@ class Scraper {
   private static idleTimeout: NodeJS.Timeout | undefined;
   private static readonly browserMutex = new Mutex();
   private static userCount = 0;
+  private static warmedUp = false;
+
+  /**
+   预热浏览器：服务启动时调用，让首次抓取无需等冷启动。
+   幂等，重复调用无副作用。
+   */
+  static async warmUp(): Promise<void> {
+    if (this.warmedUp) return;
+    await this.initBrowser();
+    this.warmedUp = true;
+  }
 
   private static async initBrowser() {
     await this.browserMutex.runExclusive(async () => {
       if (!this.browser) {
         const { chromium } = await import('playwright');
+        const proxyURL =
+          process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
         this.browser = await chromium.launch({
           headless: true,
           args: [
@@ -30,6 +43,8 @@ class Scraper {
             '--disable-gpu',
             '--disable-blink-features=AutomationControlled',
           ],
+          // 配了 HTTPS_PROXY 时让浏览器走代理（解决国内网络）
+          ...(proxyURL ? { proxy: { server: proxyURL } } : {}),
         });
       }
       if (this.idleTimeout) clearTimeout(this.idleTimeout);

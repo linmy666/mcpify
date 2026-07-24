@@ -38,7 +38,7 @@ ${strategy}
 注意：只输出工具调用，不要输出其他文字。`;
 }
 
-export const PICKER_PROMPT = `你是一个搜索结果筛选器。你的任务是根据查询，从搜索结果中挑出 2-3 个最相关、可被进一步抓取的结果。
+export const PICKER_PROMPT = `你是一个搜索结果筛选器。你的任务是根据查询，从搜索结果中挑出 2-3 个最相关、可被进一步抓取的结果，并给每个打一个 0-1 的相关性分数。
 
 ## 筛选标准
 1. 与查询的相关性
@@ -48,12 +48,13 @@ export const PICKER_PROMPT = `你是一个搜索结果筛选器。你的任务�
 5. 最多 3 个；如果只有 1-2 个相关的也行
 6. 避免内容太相似的结果
 7. 综合 title、snippet、url 判断
+8. 分数含义：1.0 = 极其相关、信息密度高；0.5 = 相关但信息有限；0.0 = 不相关（不应选中）
 
 ## 输出格式
-返回选中结果的索引数组（基于输入顺序，从 0 开始）。例如选第 1、3、5 个则输出 [0,2,4]。
+返回 picks 数组，每项含 indice（输入顺序的 0-based 索引）和 score（0-1 相关性）。
 
 <example_output>
-{"picked_indices": [0,2,4]}
+{"picks": [{"indice": 0, "score": 0.9}, {"indice": 2, "score": 0.7}, {"indice": 4, "score": 0.6}]}
 </example_output>`;
 
 export function getExtractorPrompt(): string {

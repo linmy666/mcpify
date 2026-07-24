@@ -2,11 +2,16 @@
 
 一个**无头的 agentic 网络搜索服务**，通过 [MCP（Model Context Protocol）](https://modelcontextprotocol.io) 把深度 web 搜索能力暴露给 AI agent。
 
-普通的 web search 工具只是把链接丢给 agent。visitproject 多做了三件让搜索结果真正可用的事：
+普通的 web search 工具只是把链接丢给 agent。visitproject 多做了一系列让搜索结果真正可用的事：
 
 1. **聚合召回**——基于 SearXNG 元搜索，一次查遍 Google / Bing / DuckDuckGo 等 70+ 引擎
-2. **去重 + 重排**——用 embedding 算相似度，过滤掉与问题无关的、去掉重复的，按相关性排序
+2. **去重 + 重排**——用 embedding 算相似度，过滤掉与问题无关的、去掉重复的，按相关性排序；embedding 不可用时自动降级到 URL 规范化 + 标题 Jaccard 去重
 3. **正文提取**——deep 模式用无头浏览器抓取 + Readability 提取正文，再让 LLM 抽取关键事实
+4. **真实的 relevance score**——quick 模式用 embedding 相似度，deep 模式用 LLM picker 打分（不是编造的递减序列）
+5. **成本护栏**——deep 模式有 LLM 调用次数、抓取 URL 数的硬上限，防止研究循环跑飞烧钱
+6. **结果缓存**——LRU + TTL，重复相似 query 省下 50%+ 成本
+7. **多引擎 fallback**——SearXNG 不可用时自动退到 DuckDuckGo / Tavily
+8. **流式中间结果**——deep 模式每轮通过 MCP progress notification 推送当前进度
 
 最终 agent 拿到的是**干净的结构化结果**（标题 + URL + 正文 + 分数），而不是一堆要自己点开的链接。
 
@@ -165,7 +170,28 @@ visitproject/
 ```bash
 npm run dev      # watch 模式编译
 npm run typecheck
+npm test         # 跑测试（29 个，覆盖 similarity/chunker/dedup/cache）
 ```
+
+## 全部配置项
+
+| 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `SEARXNG_URL` | http://localhost:8080 | SearXNG 地址（必需） |
+| `LLM_PROVIDER` | openai | openai / ollama |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | — | chat 模型 |
+| `EMBEDDING_*` | 同 LLM | embedding 模型 |
+| `VISIT_DEPTH` | deep | 默认搜索深度 |
+| `VISIT_MAX_RESULTS` | 12 | 返回结果上限 |
+| `VISIT_MAX_ITERATIONS` | 6 | deep 模式最大轮数 |
+| `VISIT_MAX_LLM_CALLS` | 20 | **成本护栏**：单请求 LLM 调用上限 |
+| `VISIT_MAX_SCRAPE_URLS` | 8 | **成本护栏**：单请求抓取上限 |
+| `VISIT_CACHE_TTL` | 3600000 | 缓存 TTL（毫秒），0=禁用 |
+| `VISIT_CACHE_SIZE` | 64 | 缓存条数 |
+| `VISIT_FALLBACK` | duckduckgo | SearXNG 挂时的后备引擎 |
+| `TAVILY_API_KEY` | — | Tavily fallback 用（可选） |
+| `VISIT_SCRAPE_CONCURRENCY` | 3 | 抓取并发上限 |
+| `HTTPS_PROXY` / `HTTP_PROXY` | — | 代理（解决国内网络） |
 
 ## License
 

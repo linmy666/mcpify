@@ -16,11 +16,28 @@
  */
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { buildServer } from './server';
+import Scraper from './core/scraper';
 
 async function main() {
+  // 配置全局 HTTP 代理（Node fetch / undici 自动使用）
+  const proxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY;
+  if (proxy) {
+    try {
+      const { setGlobalDispatcher, ProxyAgent } = await import('undici');
+      setGlobalDispatcher(new ProxyAgent(proxy));
+      console.error(`[visitproject] 已启用代理: ${proxy}`);
+    } catch {
+      console.warn('[visitproject] undici 不可用，fetch 不会走代理');
+    }
+  }
+
   const server = buildServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
+
+  // 后台预热浏览器，让首次 deep 搜索无需等冷启动（失败不影响主流程）
+  Scraper.warmUp().catch(() => undefined);
+
   // 日志走 stderr，不污染 stdio 的 MCP 消息
   console.error('[visitproject] MCP server 已启动，等待客户端连接...');
 }

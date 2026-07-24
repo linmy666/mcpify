@@ -5,7 +5,8 @@
  - search(query, source, depth)：主搜索入口。quick=单次召回+重排；deep=agentic 多轮研究
  - scrape(url)：抓取指定 URL 的正文（Playwright + Readability）
 
- 入口在 index.ts，这里只定义 server 和工具处理器。
+ 支持：结果缓存（省 50%+ 成本）、成本护栏、流式中间结果（progress notification）。
+ 入口在 index.ts。
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import z from 'zod';
@@ -14,23 +15,30 @@ import { executeSearch } from './core/pipeline';
 import { runResearcher } from './core/researcher';
 import { ENGINE_PRESETS } from './core/searxng';
 import Scraper from './core/scraper';
+import { ResultCache, cacheKey } from './core/cache';
 import { loadConfig } from './config';
 import { Chunk, SearchSource } from './types';
 
-function chunkToResult(c: Chunk, index: number, max: number) {
+function chunkToResult(c: Chunk) {
+  // score 用真实的相似度/打分：quick 模式来自 embedding，deep 模式来自 picker
+  // 没有时回退到 0.5（中性），不再编造递减序列
+  const score = c.metadata.similarity ?? 0.5;
   return {
     title: c.metadata.title,
     url: c.metadata.url,
     content: c.content,
-    score: Number((1 - index / (max + 1)).toFixed(3)),
+    score: Number(score.toFixed(3)),
   };
 }
 
 export function buildServer(): McpServer {
   const server = new McpServer({
     name: 'visitproject',
-    version: '0.1.0',
+    version: '0.2.0',
   });
+
+  const cfg = loadConfig();
+  const cache = new ResultCache<Chunk[]>(cfg.cacheSize, cfg.cacheTTL);
 
   // ---------- search ----------
   server.tool(
@@ -43,7 +51,8 @@ export function buildServer(): McpServer {
 - depth（可选）：quick（单次召回+向量重排，快）/ deep（agentic 多轮研究+抓正文，质量高，默认）
 - max_results（可选）：返回结果上限，默认 12
 
-适合 agent 需要联网获取最新信息、核实事实、调研某个主题时调用。`,
+适合 agent 需要联网获取最新信息、核实事实、调研某个主题时调用。
+deep 模式会通过 progress notification 流式推送每轮的中间结果。`,
     {
       query: z.string().describe('要搜索的问题或关键词'),
       source: z
@@ -56,12 +65,36 @@ export function buildServer(): McpServer {
         .describe('搜索深度：quick 快但浅，deep 慢但深入'),
       max_results: z.number().default(12).describe('返回结果上限'),
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const cfg = loadConfig();
         const source = (args.source as SearchSource) ?? 'web';
         const depth = (args.depth as 'quick' | 'deep') ?? cfg.defaultDepth;
         const maxResults = args.max_results ?? cfg.maxResults;
+
+        // 1. 查缓存（deep 模式因结果随研究过程变化，也缓存最终聚合结果）
+        const key = cacheKey(args.query, source, depth);
+        const cached = cache.get(key);
+        if (cached) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    query: args.query,
+                    source,
+                    depth,
+                    count: cached.slice(0, maxResults).length,
+                    cached: true,
+                    results: cached.slice(0, maxResults).map(chunkToResult),
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
 
         const llm = createLLM();
         const embedding = createEmbedding();
@@ -69,11 +102,41 @@ export function buildServer(): McpServer {
         let chunks: Chunk[];
 
         if (depth === 'deep') {
+          // deep 模式：每轮通过 progress notification 流式推送中间结果
+          const sendProgress = async (p: {
+            iteration: number;
+            totalIterations: number;
+            resultsSoFar: number;
+            newResults: Chunk[];
+          }) => {
+            if (!extra?.sendNotification) return;
+            try {
+              await extra.sendNotification({
+                method: 'notifications/progress',
+                params: {
+                  progress: p.resultsSoFar,
+                  total: p.totalIterations,
+                  progressToken: `deep-search-${key}`,
+                  // 自定义扩展数据放 _meta（MCP 规范允许的扩展位）
+                  _meta: {
+                    message: `第 ${p.iteration}/${p.totalIterations} 轮，累计 ${p.resultsSoFar} 条结果`,
+                    partialResults: p.newResults
+                      .slice(0, 3)
+                      .map((c) => ({ title: c.metadata.title, url: c.metadata.url })),
+                  },
+                },
+              });
+            } catch {
+              /* notification 失败不影响主流程 */
+            }
+          };
+
           chunks = await runResearcher({
             query: args.query,
             source,
             llm,
             embedding,
+            onProgress: sendProgress,
           });
         } else {
           const searchConfig =
@@ -87,8 +150,11 @@ export function buildServer(): McpServer {
           });
         }
 
+        // 2. 写缓存
+        cache.set(key, chunks);
+
         const sliced = chunks.slice(0, maxResults);
-        const results = sliced.map((c, i) => chunkToResult(c, i, sliced.length));
+        const results = sliced.map((c) => chunkToResult(c));
 
         return {
           content: [
@@ -100,6 +166,7 @@ export function buildServer(): McpServer {
                   source,
                   depth,
                   count: results.length,
+                  cached: false,
                   results,
                 },
                 null,

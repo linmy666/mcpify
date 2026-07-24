@@ -24,6 +24,22 @@ export interface VisitConfig {
   defaultDepth: 'quick' | 'deep';
   /** 返回结果上限 */
   maxResults: number;
+  /** deep 模式 researcher 最大迭代轮数 */
+  maxIterations: number;
+  /** deep 模式单个请求的 LLM 调用次数硬上限（成本护栏） */
+  maxLLMCalls: number;
+  /** deep 模式单个请求的最大抓取 URL 数（成本护栏） */
+  maxScrapeURLs: number;
+  /** 结果缓存 TTL（毫秒）；0 = 禁用缓存 */
+  cacheTTL: number;
+  /** 结果缓存容量（条数） */
+  cacheSize: number;
+  /** SearXNG 超时后备用的引擎：duckduckgo / tavily / none */
+  fallbackEngine: 'duckduckgo' | 'tavily' | 'none';
+  /** Tavily API key（fallback 用） */
+  tavilyKey?: string;
+  /** 抓取并发上限 */
+  scrapeConcurrency: number;
 }
 
 const required = (key: string, fallback?: string): string => {
@@ -80,6 +96,14 @@ export function loadConfig(): VisitConfig {
     },
     defaultDepth: (optional('VISIT_DEPTH', 'deep') as 'quick' | 'deep'),
     maxResults: Number(optional('VISIT_MAX_RESULTS', '12')),
+    maxIterations: Number(optional('VISIT_MAX_ITERATIONS', '6')),
+    maxLLMCalls: Number(optional('VISIT_MAX_LLM_CALLS', '20')),
+    maxScrapeURLs: Number(optional('VISIT_MAX_SCRAPE_URLS', '8')),
+    cacheTTL: Number(optional('VISIT_CACHE_TTL', '3600000')),
+    cacheSize: Number(optional('VISIT_CACHE_SIZE', '64')),
+    fallbackEngine: (optional('VISIT_FALLBACK', 'duckduckgo') as 'duckduckgo' | 'tavily' | 'none'),
+    tavilyKey: optional('TAVILY_API_KEY') || undefined,
+    scrapeConcurrency: Number(optional('VISIT_SCRAPE_CONCURRENCY', '3')),
   };
 
   return cached;

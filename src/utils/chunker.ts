@@ -22,7 +22,7 @@ export const splitText = (
   maxTokens = 512,
   overlapTokens = 64,
 ): string[] => {
-  const segments = text.split(splitRegex).filter(Boolean);
+  const segments = text.split(splitRegex).filter((s) => s.trim());
   if (segments.length === 0) return [];
 
   const segmentTokenCounts = segments.map(getTokenCount);
