@@ -1,0 +1,16 @@
+[
+  {
+    "name": "nodejs-docs",
+    "url": "https://nodejs.org/api/",
+    "maxDepth": 1,
+    "maxPages": 50,
+    "_comment": "Node.js 官方文档，maxDepth=1 表示根页 + 它的直链页面"
+  },
+  {
+    "name": "whatwg-fetch",
+    "url": "https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API",
+    "maxDepth": 1,
+    "maxPages": 30,
+    "_comment": "MDN Fetch API 文档示例"
+  }
+]

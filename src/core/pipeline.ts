@@ -18,10 +18,34 @@ import { dedupIndices } from '../utils/dedup';
 import { searxngLanguage } from '../utils/lang';
 import { truncateContent } from '../utils/truncate';
 import { createLogger } from '../utils/logger';
+import { searchLocalIndex } from '../indexer/manager';
+import { loadConfig } from '../config';
 import { Chunk } from '../types';
 import { PICKER_PROMPT, getExtractorPrompt } from '../prompts/researcher';
 
 const logger = createLogger('pipeline');
+
+/**
+ 先查本地自建索引。命中数 ≥ indexMinHits 就直接返回（跳过 SearXNG），
+ 否则返回 null，调用方继续走 SearXNG fallback 链。
+ 返回的是 SearxngRawResult 形状，和 SearXNG 结果无缝合并。
+ */
+function tryLocalIndex(q: string): { results: SearxngRawResult[]; suggestions: string[] } | null {
+  const cfg = loadConfig();
+  const hits = searchLocalIndex(q, cfg.indexTopK);
+  if (hits.length >= cfg.indexMinHits) {
+    logger.info(`本地索引命中 ${hits.length} 条，跳过 SearXNG`, { query: q });
+    return {
+      results: hits.map((h) => ({
+        title: h.title,
+        url: h.url,
+        content: h.content,
+      })),
+      suggestions: [],
+    };
+  }
+  return null;
+}
 
 export interface ExecuteSearchParams {
   queries: string[];
@@ -64,8 +88,12 @@ async function runQuickPipeline(input: ExecuteSearchParams): Promise<Chunk[]> {
   const allResults: Array<Chunk & { _embedding: number[] }> = [];
 
   const searchOne = async (q: string) => {
-    const cfg = withLanguage(input.searchConfig, q);
-    const res = await searchWithFallback(q, () => searchSearxng(q, cfg), cfg);
+    // 1. 先查本地自建索引（命中够多就跳过 SearXNG）
+    let res = tryLocalIndex(q);
+    if (!res) {
+      const cfg = withLanguage(input.searchConfig, q);
+      res = await searchWithFallback(q, () => searchSearxng(q, cfg), cfg);
+    }
 
     let enriched: Array<Chunk & { _embedding: number[] }> = [];
     try {
@@ -125,8 +153,12 @@ async function runDeepPipeline(input: ExecuteSearchParams): Promise<Chunk[]> {
   // 1. 召回所有查询的原始结果
   const rawResults: Chunk[] = [];
   const searchOne = async (q: string) => {
-    const cfg = withLanguage(input.searchConfig, q);
-    const res = await searchWithFallback(q, () => searchSearxng(q, cfg), cfg);
+    // 1. 先查本地自建索引（命中够多就跳过 SearXNG）
+    let res = tryLocalIndex(q);
+    if (!res) {
+      const cfg = withLanguage(input.searchConfig, q);
+      res = await searchWithFallback(q, () => searchSearxng(q, cfg), cfg);
+    }
     for (const r of res.results) {
       rawResults.push({
         content: r.content || r.title,

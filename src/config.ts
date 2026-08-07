@@ -40,6 +40,14 @@ export interface VisitConfig {
   tavilyKey?: string;
   /** 抓取并发上限 */
   scrapeConcurrency: number;
+  /** 本地索引文件路径（MiniSearch 持久化） */
+  indexPath: string;
+  /** 数据源配置路径（sources.json） */
+  sourcesPath: string;
+  /** 本地索引召回数量（命中后直接返回，不再走 SearXNG） */
+  indexTopK: number;
+  /** 本地索引命中多少条才认为"够用"，不再 fallback SearXNG */
+  indexMinHits: number;
 }
 
 const required = (key: string, fallback?: string): string => {
@@ -104,6 +112,10 @@ export function loadConfig(): VisitConfig {
     fallbackEngine: (optional('VISIT_FALLBACK', 'duckduckgo') as 'duckduckgo' | 'tavily' | 'none'),
     tavilyKey: optional('TAVILY_API_KEY') || undefined,
     scrapeConcurrency: Number(optional('VISIT_SCRAPE_CONCURRENCY', '3')),
+    indexPath: optional('VISIT_INDEX_PATH', './data/index.json'),
+    sourcesPath: optional('VISIT_SOURCES_PATH', './data/sources.json'),
+    indexTopK: Number(optional('VISIT_INDEX_TOP_K', '5')),
+    indexMinHits: Number(optional('VISIT_INDEX_MIN_HITS', '3')),
   };
 
   return cached;

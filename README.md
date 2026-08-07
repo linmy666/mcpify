@@ -191,7 +191,49 @@ npm test         # 跑测试（29 个，覆盖 similarity/chunker/dedup/cache）
 | `VISIT_FALLBACK` | duckduckgo | SearXNG 挂时的后备引擎 |
 | `TAVILY_API_KEY` | — | Tavily fallback 用（可选） |
 | `VISIT_SCRAPE_CONCURRENCY` | 3 | 抓取并发上限 |
+| `VISIT_INDEX_PATH` | ./data/index.json | **本地索引文件**（自建垂直索引） |
+| `VISIT_SOURCES_PATH` | ./data/sources.json | **数据源配置**（要爬取哪些站） |
+| `VISIT_INDEX_TOP_K` | 5 | 本地索引召回数 |
+| `VISIT_INDEX_MIN_HITS` | 3 | 本地命中多少条才跳过 SearXNG |
 | `HTTPS_PROXY` / `HTTP_PROXY` | — | 代理（解决国内网络） |
+
+## 垂直自建索引（v0.4.0）
+
+除了借 SearXNG 搜全网，visitproject 还能**自建垂直索引**——你指定几个网站，它爬取建本地索引，搜索时**先查本地索引，命中够多就不再依赖 Google/Bing**。数据你掌控，可定制，零外部依赖。
+
+### 建索引
+
+```bash
+# 1. 编辑数据源配置（编辑 data/sources.json，加你想索引的网站）
+# 2. 爬取 + 建索引
+npm run index
+# 或指定自定义配置
+node dist/cli.js index --sources ./my-sources.json
+```
+
+数据源配置 `data/sources.json`：
+```json
+[
+  {
+    "name": "nodejs-docs",
+    "url": "https://nodejs.org/api/",
+    "maxDepth": 1,
+    "maxPages": 50
+  }
+]
+```
+
+### 工作原理
+
+```
+search(query)
+  ├─ 1. 查本地 MiniSearch 索引（自建，CJK 分词，毫秒级）
+  │     命中 ≥ indexMinHits → 直接返回，跳过 SearXNG
+  ├─ 2. 命中不足 → searchWithFallback（SearXNG → DDG → Tavily）
+  └─ 合并去重
+```
+
+爬虫：BFS 同域遍历，礼貌限速（每页 500ms 间隔），限并发（3），用 Playwright + Readability 提正文。CJK tokenizer 让中文 query 能单字召回。
 
 ## License
 

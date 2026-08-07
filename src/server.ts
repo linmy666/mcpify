@@ -34,7 +34,7 @@ function chunkToResult(c: Chunk) {
 export function buildServer(): McpServer {
   const server = new McpServer({
     name: 'visitproject',
-    version: '0.3.0',
+    version: '0.4.0',
   });
 
   const cfg = loadConfig();

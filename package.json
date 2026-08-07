@@ -1,15 +1,17 @@
 {
   "name": "visitproject",
-  "version": "0.3.0",
-  "description": "无头 agentic 网络搜索 MCP server。给 AI agent 提供带去重、重排、正文提取的深度 web 搜索能力。",
+  "version": "0.4.0",
+  "description": "无头 agentic 网络搜索 MCP server，带垂直自建索引。给 AI agent 提供带去重、重排、正文提取、本地索引的深度 web 搜索能力。",
   "type": "commonjs",
   "main": "dist/index.js",
   "bin": {
-    "visitproject": "dist/index.js"
+    "visitproject": "dist/index.js",
+    "visitproject-index": "dist/cli.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/index.js",
+    "index": "node dist/cli.js index",
     "dev": "tsc --watch",
     "typecheck": "tsc --noEmit",
     "test": "node --test --import tsx \"test/*.test.ts\""
@@ -20,6 +22,7 @@
     "async-mutex": "^0.5.0",
     "js-tiktoken": "^1.0.21",
     "jsdom": "^29.1.1",
+    "minisearch": "^7.2.0",
     "ollama": "^0.6.3",
     "openai": "^6.49.0",
     "playwright": "^1.61.1",
