@@ -28,6 +28,23 @@ class Scraper {
     this.warmedUp = true;
   }
 
+  /**
+   优雅关闭：杀掉常驻浏览器进程。进程退出前调用，避免泄漏。
+   */
+  static async shutdown(): Promise<void> {
+    await this.browserMutex.runExclusive(async () => {
+      if (this.idleTimeout) {
+        clearTimeout(this.idleTimeout);
+        this.idleTimeout = undefined;
+      }
+      if (this.browser) {
+        await this.browser.close().catch(() => undefined);
+        this.browser = undefined;
+      }
+      this.warmedUp = false;
+    });
+  }
+
   private static async initBrowser() {
     await this.browserMutex.runExclusive(async () => {
       if (!this.browser) {

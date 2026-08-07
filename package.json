@@ -1,6 +1,6 @@
 {
   "name": "visitproject",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "无头 agentic 网络搜索 MCP server。给 AI agent 提供带去重、重排、正文提取的深度 web 搜索能力。",
   "type": "commonjs",
   "main": "dist/index.js",

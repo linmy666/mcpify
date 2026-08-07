@@ -15,8 +15,13 @@ import Scraper from './scraper';
 import { computeSimilarity } from '../utils/similarity';
 import { splitText } from '../utils/chunker';
 import { dedupIndices } from '../utils/dedup';
+import { searxngLanguage } from '../utils/lang';
+import { truncateContent } from '../utils/truncate';
+import { createLogger } from '../utils/logger';
 import { Chunk } from '../types';
 import { PICKER_PROMPT, getExtractorPrompt } from '../prompts/researcher';
+
+const logger = createLogger('pipeline');
 
 export interface ExecuteSearchParams {
   queries: string[];
@@ -32,6 +37,8 @@ export interface ExecuteSearchParams {
   scrapeBudget?: { remaining: number };
   /** 抓取并发上限 */
   scrapeConcurrency?: number;
+  /** scrape 失败收集器（调用方可用来回报错误给 agent） */
+  scrapeErrors?: string[];
 }
 
 export async function executeSearch(
@@ -43,16 +50,22 @@ export async function executeSearch(
   return runDeepPipeline(input);
 }
 
+/** 把检测到的语言并入 searchConfig（SearXNG 的 language 参数） */
+function withLanguage(
+  base: SearxngSearchOptions | undefined,
+  query: string,
+): SearxngSearchOptions {
+  const lang = searxngLanguage(query);
+  return { ...(base || {}), ...(lang !== 'en' ? { language: lang } : {}) };
+}
+
 // ---------- quick：召回 + embedding 去重 + 重排 ----------
 async function runQuickPipeline(input: ExecuteSearchParams): Promise<Chunk[]> {
   const allResults: Array<Chunk & { _embedding: number[] }> = [];
 
   const searchOne = async (q: string) => {
-    const res = await searchWithFallback(
-      q,
-      () => searchSearxng(q, input.searchConfig),
-      input.searchConfig,
-    );
+    const cfg = withLanguage(input.searchConfig, q);
+    const res = await searchWithFallback(q, () => searchSearxng(q, cfg), cfg);
 
     let enriched: Array<Chunk & { _embedding: number[] }> = [];
     try {
@@ -112,11 +125,8 @@ async function runDeepPipeline(input: ExecuteSearchParams): Promise<Chunk[]> {
   // 1. 召回所有查询的原始结果
   const rawResults: Chunk[] = [];
   const searchOne = async (q: string) => {
-    const res = await searchWithFallback(
-      q,
-      () => searchSearxng(q, input.searchConfig),
-      input.searchConfig,
-    );
+    const cfg = withLanguage(input.searchConfig, q);
+    const res = await searchWithFallback(q, () => searchSearxng(q, cfg), cfg);
     for (const r of res.results) {
       rawResults.push({
         content: r.content || r.title,
@@ -171,6 +181,18 @@ async function runDeepPipeline(input: ExecuteSearchParams): Promise<Chunk[]> {
     })
     .filter((r: Chunk | undefined): r is Chunk => r !== undefined);
 
+  // P0-3 降级：picker 选空（LLM 没选中任何结果）时，直接返回 top-N snippet，
+  // 不让用户拿到空结果。按 SearXNG 原始顺序取前 5。
+  if (picked.length === 0) {
+    logger.warn('picker 未选中任何结果，降级返回原始 snippet', {
+      rawCount: rawResults.length,
+    });
+    return rawResults.slice(0, 5).map((r) => ({
+      ...r,
+      content: truncateContent(r.content),
+    }));
+  }
+
   // 3. 过滤掉已经抓过的 URL，并受 scrape 预算限制
   const already = input.alreadyScrapedURLs ?? [];
   let toScrape = picked.filter((r) => !already.includes(r.metadata.url));
@@ -215,7 +237,7 @@ async function runDeepPipeline(input: ExecuteSearchParams): Promise<Chunk[]> {
             });
             return out.extracted_facts;
           } catch (err) {
-            console.warn(`[pipeline] 抽取失败 ${result.metadata.url}:`, err);
+            logger.warn(`抽取失败 ${result.metadata.url}`, { err: (err as Error).message });
             return '';
           }
         }),
@@ -224,12 +246,14 @@ async function runDeepPipeline(input: ExecuteSearchParams): Promise<Chunk[]> {
       const merged = facts.filter(Boolean).join('\n');
       if (merged.trim()) {
         extracted.push({
-          content: merged,
+          content: truncateContent(merged),
           metadata: { title: result.metadata.title, url: result.metadata.url },
         });
       }
     } catch (err) {
-      console.warn(`[pipeline] 抓取/抽取失败 ${result.metadata.url}:`, err);
+      const errMsg = `抓取/抽取失败 ${result.metadata.url}: ${(err as Error).message}`;
+      logger.warn(errMsg);
+      if (input.scrapeErrors) input.scrapeErrors.push(errMsg);
     }
   });
 

@@ -16,6 +16,7 @@ import { executeSearch } from './pipeline';
 import { ENGINE_PRESETS } from './searxng';
 import { getResearcherPrompt } from '../prompts/researcher';
 import { loadConfig } from '../config';
+import { createLogger } from '../utils/logger';
 import {
   ChatMessage,
   Chunk,
@@ -23,6 +24,8 @@ import {
   ToolCall,
   VisitTool,
 } from '../types';
+
+const logger = createLogger('researcher');
 
 /** 单轮搜索后的进度回调，用于流式推送中间结果 */
 export type ResearchProgress = (data: {
@@ -135,6 +138,9 @@ export async function runResearcher(input: ResearcherInput): Promise<Chunk[]> {
 
   const allChunks: Chunk[] = [];
   const scrapedURLs = new Set<string>();
+  const searchedQueries = new Set<string>(); // P0-1 死循环防护：记录已搜过的 query
+  let consecutiveNoNewQueries = 0; // 连续多少轮没有新 query 了
+  const scrapeErrors: string[] = []; // P0-4 收集抓取错误
 
   for (let i = 0; i < maxIterations; i++) {
     // 预算耗尽则强制停止
@@ -152,14 +158,17 @@ export async function runResearcher(input: ResearcherInput): Promise<Chunk[]> {
       tools,
     });
 
+    // P0-2 修复：用 tool name 做稳定 key（流式分片可能首片无 id），
+    // 同名工具只会合并参数，不会重复。忽略无 name 的孤儿分片。
     const accum = new Map<string, ToolCall>();
     for await (const chunk of stream) {
       for (const tc of chunk.toolCallChunk) {
-        const existing = accum.get(tc.id || tc.name);
+        if (!tc.name) continue;
+        const existing = accum.get(tc.name);
         if (existing) {
           existing.arguments = { ...existing.arguments, ...tc.arguments };
         } else {
-          accum.set(tc.id || tc.name, { ...tc });
+          accum.set(tc.name, { ...tc });
         }
       }
     }
@@ -184,6 +193,32 @@ export async function runResearcher(input: ResearcherInput): Promise<Chunk[]> {
       ['web_search', 'academic_search', 'social_search'].includes(tc.name),
     );
 
+    // P0-1 死循环防护：本轮所有 query 是否都已搜过？
+    const norm = (s: string) =>
+      Array.isArray(s) ? s.join(' ') : String(s);
+    const thisRoundQueries = searchCalls.flatMap((tc) =>
+      (Array.isArray(tc.arguments.queries)
+        ? tc.arguments.queries
+        : [tc.arguments.queries]
+      ).map(norm),
+    );
+    const allDup =
+      thisRoundQueries.length > 0 &&
+      thisRoundQueries.every((q) => searchedQueries.has(q.trim().toLowerCase()));
+    if (allDup) {
+      consecutiveNoNewQueries += 1;
+      if (consecutiveNoNewQueries >= 2) {
+        logger.warn('连续 2 轮无新 query，判定死循环，强制结束', {
+          iteration: i + 1,
+        });
+        break;
+      }
+      // 还有新 query 就重置计数器
+    } else {
+      consecutiveNoNewQueries = 0;
+      thisRoundQueries.forEach((q) => searchedQueries.add(q.trim().toLowerCase()));
+    }
+
     const resultsPerCall = await Promise.all(
       searchCalls.map(async (tc) => {
         const action = actionMap.get(tc.name)!;
@@ -200,6 +235,7 @@ export async function runResearcher(input: ResearcherInput): Promise<Chunk[]> {
           llmBudget,
           scrapeBudget,
           scrapeConcurrency: cfg.scrapeConcurrency,
+          scrapeErrors,
         });
         // 记录本轮抓过的 URL，下轮避免重复抓
         chunks.forEach((c) => scrapedURLs.add(c.metadata.url));
@@ -251,6 +287,14 @@ export async function runResearcher(input: ResearcherInput): Promise<Chunk[]> {
     }
   }
 
+  // P0-4 汇总抓取错误日志（生产可观测）
+  if (scrapeErrors.length > 0) {
+    logger.warn(`本轮研究共 ${scrapeErrors.length} 次抓取失败`, {
+      errors: scrapeErrors,
+      budgetRemaining: { llm: llmBudget.remaining, scrape: scrapeBudget.remaining },
+    });
+  }
+
   // 按 URL 聚合去重：同 URL 的内容合并
   const byURL = new Map<string, Chunk>();
   for (const c of allChunks) {
@@ -261,6 +305,13 @@ export async function runResearcher(input: ResearcherInput): Promise<Chunk[]> {
       byURL.set(c.metadata.url, { ...c, metadata: { ...c.metadata } });
     }
   }
+
+  logger.info('研究完成', {
+    query: input.query,
+    sources: byURL.size,
+    llmBudgetUsed: cfg.maxLLMCalls - llmBudget.remaining,
+    scrapeBudgetUsed: cfg.maxScrapeURLs - scrapeBudget.remaining,
+  });
 
   return Array.from(byURL.values());
 }

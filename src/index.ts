@@ -40,6 +40,15 @@ async function main() {
 
   // 日志走 stderr，不污染 stdio 的 MCP 消息
   console.error('[visitproject] MCP server 已启动，等待客户端连接...');
+
+  // 优雅退出：收到信号时关掉浏览器，避免进程泄漏
+  const shutdown = async (sig: string) => {
+    console.error(`[visitproject] 收到 ${sig}，正在关闭...`);
+    await Scraper.shutdown().catch(() => undefined);
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
 }
 
 main().catch((err) => {
